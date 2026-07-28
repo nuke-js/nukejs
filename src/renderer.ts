@@ -267,15 +267,23 @@ async function renderFunctionComponent(
 
       // Split props: wrapper attrs go on the <span>, the rest reach the component.
       const { wrapperAttrs, componentProps } = splitWrapperAttrs(props);
-      const wrapperAttrStr  = buildWrapperAttrString(wrapperAttrs);
-      const serializedProps = serializePropsForHydration(componentProps, ctx.registry);
+      const wrapperAttrStr = buildWrapperAttrString(wrapperAttrs);
+
+      // Resolve props once into a matched pair: `real` (actual React nodes,
+      // used to produce the initial SSR markup below) and `json` (the
+      // JSON-safe payload embedded in data-hydrate-props). Deriving both from
+      // the same pass guarantees any server-rendered content they contain is
+      // identical in both places — required for hydrateRoot() to reconcile
+      // without a mismatch. See prepareProps() for details.
+      const { real: hydrationSafeProps, json: serializedProps } =
+        await prepareProps(componentProps, ctx);
       log.verbose(`Client component rendered for hydration: ${id} (${path.basename(filePath)})`);
 
       // Optionally SSR the component so the initial HTML is meaningful
       // (improves perceived performance and avoids layout shift).
       const html = ctx.skipClientSSR
         ? ''
-        : renderToString(createElement(type as React.ComponentType<any>, componentProps));
+        : renderToString(createElement(type as React.ComponentType<any>, hydrationSafeProps));
 
       return `<span data-hydrate-id="${id}"${wrapperAttrStr} data-hydrate-props="${escapeHtml(
         JSON.stringify(serializedProps),
@@ -295,74 +303,133 @@ async function renderFunctionComponent(
   return renderElementToHtml(resolved, ctx);
 }
 
-// ─── Prop serialization ───────────────────────────────────────────────────────
+// ─── Prop resolution ──────────────────────────────────────────────────────────
 
 /**
- * Converts props into a JSON-serializable form for the data-hydrate-props
- * attribute.  React elements inside props are serialized to a tagged object
- * format ({ __re: 'html'|'client', … }) that the browser's reconstructElement
- * function (in bundle.ts) can turn back into real React elements.
+ * Resolves a props object into a matched pair:
  *
- * Functions are dropped (cannot be serialized).
+ *   real  — the same props, but with any embedded *server*-component React
+ *           elements (see prepareElement) replaced by an opaque static-HTML
+ *           wrapper. Passed to `renderToString` to build the client boundary's
+ *           initial SSR markup.
+ *   json  — a JSON-safe version of the same tree for the data-hydrate-props
+ *           attribute, so the browser can reconstruct equivalent props when it
+ *           hydrates the component.
+ *
+ * Deriving both from a single pass — and rendering each server component's
+ * HTML exactly once — guarantees the two stay in sync. Previously these were
+ * produced independently: the "real" props kept the original, unserialized
+ * children (so SSR markup looked correct), while the serialized props simply
+ * dropped any server component it found (they aren't function components the
+ * client can construct on its own). That meant `data-hydrate-props` silently
+ * lost content like `<Link><Posts /></Link>`'s children, so hydrateRoot()
+ * mounted the client with no children while the DOM it was reconciling
+ * against had real content in it — a hydration mismatch. Text children never
+ * hit this path (strings serialize as themselves), which is why the bug only
+ * showed up with a component child.
  */
-function serializePropsForHydration(
+async function prepareProps(
   props: any,
-  registry: Map<string, string>,
-): any {
-  if (!props || typeof props !== 'object') return props;
-  const out: any = {};
+  ctx: RenderContext,
+): Promise<{ real: any; json: any }> {
+  if (!props || typeof props !== 'object') return { real: props, json: props };
+  const real: any = {};
+  const json: any = {};
   for (const [key, value] of Object.entries(props as Record<string, any>)) {
-    const s = serializeValue(value, registry);
-    if (s !== undefined) out[key] = s;
+    const p = await prepareValue(value, ctx);
+    real[key] = p.real;
+    if (p.json !== undefined) json[key] = p.json;
   }
-  return out;
+  return { real, json };
 }
 
-function serializeValue(value: any, registry: Map<string, string>): any {
-  if (value === null || value === undefined)  return value;
-  if (typeof value === 'function')            return undefined; // not serializable
-  if (typeof value !== 'object')              return value;
-  if (Array.isArray(value))
-    return value.map(v => serializeValue(v, registry)).filter(v => v !== undefined);
-  if ((value as any).$$typeof)
-    return serializeReactElement(value, registry);
+async function prepareValue(value: any, ctx: RenderContext): Promise<{ real: any; json: any }> {
+  if (value === null || value === undefined) return { real: value, json: value };
+  if (typeof value === 'function')           return { real: value, json: undefined }; // not serializable
+  if (typeof value !== 'object')             return { real: value, json: value };
 
-  const out: any = {};
-  for (const [k, v] of Object.entries(value as Record<string, any>)) {
-    const s = serializeValue(v, registry);
-    if (s !== undefined) out[k] = s;
+  if (Array.isArray(value)) {
+    const items = await Promise.all(value.map(v => prepareValue(v, ctx)));
+    return {
+      real: items.map(i => i.real),
+      json: items.map(i => i.json).filter(i => i !== undefined),
+    };
   }
-  return out;
+
+  if ((value as any).$$typeof) return prepareElement(value, ctx);
+
+  const real: any = {};
+  const json: any = {};
+  for (const [k, v] of Object.entries(value as Record<string, any>)) {
+    const p = await prepareValue(v, ctx);
+    real[k] = p.real;
+    if (p.json !== undefined) json[k] = p.json;
+  }
+  return { real, json };
 }
 
 /**
- * Serializes a React element to its wire format:
- *   Native element  → { __re: 'html',   tag, props }
- *   Client component → { __re: 'client', componentId, props }
- *   Server component → undefined (cannot be serialized)
+ * Resolves a single React element found inside a client component's props.
+ *
+ *   Native element (<div>, <a>, …) → recurse into its props; wire format
+ *                                     { __re: 'html', tag, props }.
+ *   Fragment (<>…</>)              → recurse into its props; wire format
+ *                                     { __re: 'fragment', props }.
+ *   Client component               → left as-is for `real` (React renders it
+ *                                     normally inside the boundary's own
+ *                                     renderToString call); wire format
+ *                                     { __re: 'client', componentId, props }
+ *                                     so the browser can mount it for real.
+ *   Server component                → cannot run in the browser at all, so
+ *                                     it's rendered to a plain HTML string
+ *                                     with the framework's own renderer
+ *                                     (handles async components and any
+ *                                     nested client boundaries inside it) and
+ *                                     wrapped in an inert
+ *                                     `<span style="display:contents">`
+ *                                     carrying that HTML — identically on
+ *                                     both `real` and `json`, so the server
+ *                                     markup and the client's reconstructed
+ *                                     tree have the same shape. Wire format
+ *                                     { __re: 'static', html }.
  */
-function serializeReactElement(element: any, registry: Map<string, string>): any {
+async function prepareElement(element: any, ctx: RenderContext): Promise<{ real: any; json: any }> {
   const { type, props } = element;
 
+  if (type === Fragment) {
+    const p = await prepareProps(props, ctx);
+    return { real: createElement(Fragment, p.real), json: { __re: 'fragment', props: p.json } };
+  }
+
   if (typeof type === 'string') {
-    return { __re: 'html', tag: type, props: serializePropsForHydration(props, registry) };
+    const p = await prepareProps(props, ctx);
+    return { real: createElement(type, p.real), json: { __re: 'html', tag: type, props: p.json } };
   }
 
   if (typeof type === 'function') {
     const componentCache = getComponentCache();
-    for (const [id, filePath] of registry.entries()) {
+    for (const [id, filePath] of ctx.registry.entries()) {
       const info = componentCache.get(filePath);
       if (!info?.isClientComponent) continue;
       if ((type as any).__nukeClientId === id || (info.exportedName && type.name === info.exportedName)) {
         (type as any).__nukeClientId = id;
+        const p = await prepareProps(props, ctx);
         return {
-          __re:        'client',
-          componentId: id,
-          props:       serializePropsForHydration(props, registry),
+          real: element, // untouched — React renders it directly within the outer renderToString call
+          json: { __re: 'client', componentId: id, props: p.json },
         };
       }
     }
+
+    // Server component — pre-render once and reuse the same markup on both sides.
+    const html = await renderElementToHtml(element, ctx);
+    const wrapperProps = {
+      style: { display: 'contents' },
+      'data-n-static': true,
+      dangerouslySetInnerHTML: { __html: html },
+    };
+    return { real: createElement('span', wrapperProps), json: { __re: 'static', html } };
   }
 
-  return undefined; // Server component — not serializable
+  return { real: element, json: undefined };
 }

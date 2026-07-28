@@ -752,25 +752,81 @@ function buildWrapperAttrString(attrs: Record<string, any>): string {
   return parts.length ? ' ' + parts.join(' ') : '';
 }
 
-function serializeProps(value: any): any {
-  if (typeof value === 'function') return undefined;   // must come before the object check
-  if (value == null || typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map(serializeProps).filter((v: any) => v !== undefined);
-  if ((value as any).$$typeof) {
-    const { type, props: p } = value as any;
-    if (typeof type === 'string') return { __re: 'html', tag: type, props: serializeProps(p) };
-    if (typeof type === 'function') {
-      const cid = (type as any).__nukeClientId ?? CLIENT_COMPONENTS[type.name];
-      if (cid) return { __re: 'client', componentId: cid, props: serializeProps(p) };
-    }
-    return undefined;
+function prepareProps(props, hydrated) {
+  if (!props || typeof props !== 'object') return Promise.resolve({ real: props, json: props });
+  const entries = Object.entries(props);
+  return Promise.all(entries.map(([, v]) => prepareValue(v, hydrated))).then((results) => {
+    const real = {};
+    const json = {};
+    entries.forEach(([key], i) => {
+      real[key] = results[i].real;
+      if (results[i].json !== undefined) json[key] = results[i].json;
+    });
+    return { real, json };
+  });
+}
+
+async function prepareValue(value, hydrated) {
+  if (value === null || value === undefined) return { real: value, json: value };
+  if (typeof value === 'function') return { real: value, json: undefined };
+  if (typeof value !== 'object') return { real: value, json: value };
+
+  if (Array.isArray(value)) {
+    const items = await Promise.all(value.map((v) => prepareValue(v, hydrated)));
+    return {
+      real: items.map((i) => i.real),
+      json: items.map((i) => i.json).filter((i) => i !== undefined),
+    };
   }
-  const out: any = {};
-  for (const [k, v] of Object.entries(value as Record<string, any>)) {
-    const s = serializeProps(v);
-    if (s !== undefined) out[k] = s;
-  }
+
+  if (value.$$typeof) return prepareElement(value, hydrated);
+
+  const out = await prepareProps(value, hydrated);
   return out;
+}
+
+// Resolves a single React element found inside a client component's props.
+// Native elements and fragments recurse into their own props. Client
+// components are left untouched for 'real' (react-dom/server renders them
+// normally within the boundary's own renderToString call below) and wired
+// through as { __re: 'client', componentId, props } for the browser to
+// mount for real. Server components can't run in the browser at all, so
+// they're rendered once with this same file's renderNode() (handles async
+// components and any nested client boundaries inside them) and wrapped in
+// an inert <span style="display:contents"> carrying that HTML —
+// identically on both 'real' and 'json', so the SSR markup and the
+// browser's reconstructed tree have the same shape and hydrateRoot() can
+// reconcile them without a mismatch.
+async function prepareElement(element, hydrated) {
+  const { type, props } = element;
+
+  if (type === Symbol.for('react.fragment')) {
+    const p = await prepareProps(props, hydrated);
+    return { real: __createElement__(Symbol.for('react.fragment'), p.real), json: { __re: 'fragment', props: p.json } };
+  }
+
+  if (typeof type === 'string') {
+    const p = await prepareProps(props, hydrated);
+    return { real: __createElement__(type, p.real), json: { __re: 'html', tag: type, props: p.json } };
+  }
+
+  if (typeof type === 'function') {
+    const cid = type.__nukeClientId ?? CLIENT_COMPONENTS[type.name];
+    if (cid) {
+      const p = await prepareProps(props, hydrated);
+      return { real: element, json: { __re: 'client', componentId: cid, props: p.json } };
+    }
+
+    const html = await renderNode(element, hydrated);
+    const wrapperProps = {
+      style: { display: 'contents' },
+      'data-n-static': true,
+      dangerouslySetInnerHTML: { __html: html },
+    };
+    return { real: __createElement__('span', wrapperProps), json: { __re: 'static', html } };
+  }
+
+  return { real: element, json: undefined };
 }
 
 async function renderNode(node: any, hydrated: Set<string>): Promise<string> {
@@ -814,10 +870,10 @@ async function renderNode(node: any, hydrated: Set<string>): Promise<string> {
       hydrated.add(clientId);
       const { wrapperAttrs, componentProps } = splitWrapperAttrs(props);
       const wrapperAttrStr  = buildWrapperAttrString(wrapperAttrs);
-      const serializedProps = serializeProps(componentProps ?? {});
+      const { real: hydrationSafeProps, json: serializedProps } = await prepareProps(componentProps ?? {}, hydrated);
       let ssrHtml: string;
       try {
-        ssrHtml = __renderToString__(__createElement__(type as any, componentProps || {}));
+        ssrHtml = __renderToString__(__createElement__(type as any, hydrationSafeProps || {}));
       } catch {
         ssrHtml = PRERENDERED_HTML[clientId] ?? '';
       }

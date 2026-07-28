@@ -96,8 +96,10 @@ type SerializedNode =
   | number
   | boolean
   | SerializedNode[]
-  | { __re: 'html';   tag: string;         props: Record<string, any> }
-  | { __re: 'client'; componentId: string; props: Record<string, any> }
+  | { __re: 'html';     tag: string;         props: Record<string, any> }
+  | { __re: 'fragment'; props: Record<string, any> }
+  | { __re: 'client';   componentId: string; props: Record<string, any> }
+  | { __re: 'static';   html: string }
   | Record<string, any>;
 
 type ModuleMap = Map<string, any>; // componentId → default export
@@ -141,6 +143,27 @@ async function reconstructElement(node: SerializedNode, mods: ModuleMap): Promis
     const n = node as { __re: 'html'; tag: string; props: Record<string, any> };
     const React = await import('react');
     return React.default.createElement(n.tag, await reconstructProps(n.props, mods));
+  }
+
+  // Fragment (<>…</>).
+  if ((node as any).__re === 'fragment') {
+    const n = node as { __re: 'fragment'; props: Record<string, any> };
+    const React = await import('react');
+    return React.default.createElement(React.default.Fragment, await reconstructProps(n.props, mods));
+  }
+
+  // Server component — cannot run in the browser, so the server sent its
+  // pre-rendered HTML instead. Wrapped in the same inert
+  // `<span style="display:contents">` the server used for its own SSR
+  // markup, so hydrateRoot() sees matching structure at this position.
+  if ((node as any).__re === 'static') {
+    const n = node as { __re: 'static'; html: string };
+    const React = await import('react');
+    return React.default.createElement('span', {
+      style: { display: 'contents' },
+      'data-n-static': true,
+      dangerouslySetInnerHTML: { __html: n.html },
+    });
   }
 
   // Plain object — pass through as-is.
