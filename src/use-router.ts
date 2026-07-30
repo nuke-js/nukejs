@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 type Router = {
     path: string;
@@ -41,5 +41,13 @@ export default function useRouter(): Router {
         window.dispatchEvent(new Event("locationchange"));
     }, []);
 
-    return { path, push, replace, back, refresh };
+    // push/replace/back/refresh are stable (useCallback with empty deps), so this
+    // object's identity only changes when `path` changes. Without this memo, every
+    // consumer got a brand-new object on every render, which is a footgun for
+    // anyone who (reasonably) puts `router` in a useEffect/useMemo dependency array
+    // — the effect would re-run on every unrelated re-render, not just navigation.
+    return useMemo(
+        () => ({ path, push, replace, back, refresh }),
+        [path, push, replace, back, refresh],
+    );
 }
