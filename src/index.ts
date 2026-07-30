@@ -26,6 +26,9 @@ export type { RequestContext } from './use-request';
 
 export { normaliseHeaders, sanitiseHeaders, getRequestStore } from './request-store';
 
+// ─── Request-scoped data cache ─────────────────────────────────────────────
+export { cache } from './cache-store';
+
 export { default as Link } from './Link';
 
 // ─── Client runtime (browser bootstrap) ────────────────────────────────────

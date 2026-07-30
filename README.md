@@ -25,6 +25,7 @@ npm create nuke@latest
 - [Configuration](#configuration)
 - [Link Component & Navigation](#link-component--navigation)
 - [useRequest() — URL Params, Query & Headers](#userequest--url-params-query--headers)
+- [cache() — Request-Scoped Data Caching](#cache--request-scoped-data-caching)
 - [Error Pages](#error-pages)
 - [Building & Deploying](#building--deploying)
 
@@ -1101,6 +1102,73 @@ export default function Home() {
 ```
 
 Changing `?lang=fr` in the URL re-renders client components automatically.
+
+---
+
+## cache() — Request-Scoped Data Caching
+
+Server components render independently, so if two components in the same page tree both need the same data, NukeJS has no way to know they're asking for the same thing — each one triggers its own database call, fetch, or computation, even though they're part of the same request:
+
+```tsx
+// app/components/Nav.tsx
+export default async function Nav() {
+  const user = await db.getUser(useRequest().params.id); // DB call #1
+  return <nav>{user.name}</nav>;
+}
+
+// app/pages/dashboard.tsx
+export default async function Dashboard() {
+  const user = await db.getUser(useRequest().params.id); // DB call #2 — same data
+  return <main>{user.email}</main>;
+}
+```
+
+`cache()` wraps an async function so repeated calls with the same arguments, **within the same request**, share a single call:
+
+```ts
+// lib/data.ts
+import { cache } from 'nukejs';
+
+export const getUser = cache(async (id: string) => {
+  return db.getUser(id); // only runs once per request, however many
+                          // components call getUser(id) with that id
+});
+```
+
+```tsx
+// app/components/Nav.tsx
+import { getUser } from '../../lib/data';
+
+export default async function Nav() {
+  const user = await getUser(useRequest().params.id as string);
+  return <nav>{user.name}</nav>;
+}
+
+// app/pages/dashboard.tsx
+import { getUser } from '../../lib/data';
+
+export default async function Dashboard() {
+  const user = await getUser(useRequest().params.id as string); // same call → no extra DB hit
+  return <main>{user.email}</main>;
+}
+```
+
+Whichever component calls `getUser('42')` first triggers the real call; every other call with `'42'` in that same request — even ones that fire concurrently, before the first has resolved — awaits that same in-flight promise instead of starting a new one.
+
+### Why not just use React's `cache()`?
+
+React ships its own `cache()`, but it relies on the React Server Components renderer to signal "this is a new request, reset the memoization table." NukeJS doesn't run the RSC protocol — it renders each request to a single HTML string (see [Pages & Routing](#pages--routing)) — so nothing would ever tell React's `cache()` to reset, risking one request's cached data leaking into another's response. NukeJS's `cache()` has the same signature and mental model as React's, but is tied to NukeJS's own per-request lifecycle instead, so it resets correctly on every request.
+
+### Scope & behaviour
+
+- **One request, one cache.** The cache is created fresh before rendering starts and discarded once the response is sent. There's no cross-request caching and nothing to invalidate — the next request simply starts with an empty cache.
+- **Keyed by function + arguments.** Two different `cache()`-wrapped functions never share entries, even if called with identical arguments. Arguments are compared by value (via JSON serialization), so `getUser('42')` and `getUser('42')` hit the same entry, but `getUser('42')` and `getUser('43')` don't.
+- **Concurrent calls are deduped too.** If two components call the same cached function before the first call has settled, both await the same pending promise — only one underlying call is made.
+- **Failed calls aren't stuck.** If a cached call rejects, that entry is removed immediately, so a later call with the same arguments in the same request retries instead of replaying the same error.
+- **Non-serializable arguments skip caching.** Arguments that can't be safely compared by value (functions, Symbols, cyclic objects) just call straight through, unmemoized, rather than being cached under an incorrect key.
+- **Safe to call anywhere.** Outside of an active request — a script, a test, client-side code — a `cache()`-wrapped function simply calls straight through with no memoization. It's always safe to import and call.
+
+`cache()` is a pure optimization: removing it (or calling the wrapped function directly) never changes what your app returns, only how many times the underlying work runs.
 
 ---
 

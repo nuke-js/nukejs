@@ -45,6 +45,7 @@ import { matchRoute, findLayoutsForRoute } from './router';
 import { findClientComponentsInTree } from './component-analyzer';
 import { renderElementToHtml, type RenderContext } from './renderer';
 import { runWithRequestStore, normaliseHeaders, sanitiseHeaders } from './request-store';
+import { runWithCacheStore } from './cache-store';
 import type { IncomingMessage } from 'http';
 import {
   runWithHtmlStore,
@@ -253,9 +254,9 @@ async function renderFile(
       query:    queryParams,
       headers:  normHeaders,
     },
-    () => runWithHtmlStore(async () => {
+    () => runWithCacheStore(() => runWithHtmlStore(async () => {
       appHtml = await renderElementToHtml(wrappedElement, ctx);
-    }),
+    })),
   );
 
   // ── Head assembly ─────────────────────────────────────────────────────────────

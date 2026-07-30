@@ -644,6 +644,46 @@ async function runWithRequestStore<T>(ctx: any, fn: () => Promise<T>): Promise<T
   try { return await fn(); } finally { __setReq(null); }
 }
 
+// ─── cache-store (inlined) ─────────────────────────────────────────────────────
+// See src/cache-store.ts for the full explanation. Request-scoped memoisation
+// for async data loaders, keyed on the wrapped function + its (serialisable)
+// arguments. Reset per request exactly like the request/html stores above.
+const __CACHE_KEY__ = Symbol.for('__nukejs_cache_store__');
+const __getCache = (): { entries: Map<string, Promise<unknown>> } | null =>
+  (globalThis as any)[__CACHE_KEY__] ?? null;
+const __setCache = (v: { entries: Map<string, Promise<unknown>> } | null): void => {
+  (globalThis as any)[__CACHE_KEY__] = v;
+};
+async function runWithCacheStore<T>(fn: () => Promise<T>): Promise<T> {
+  __setCache({ entries: new Map() });
+  try { return await fn(); } finally { __setCache(null); }
+}
+let __cacheIdCounter = 0;
+function __serialiseArgs(args: unknown[]): string | null {
+  try {
+    return JSON.stringify(args, (_k, v) => {
+      if (typeof v === 'function' || typeof v === 'symbol') throw new Error('non-serialisable');
+      return v;
+    });
+  } catch { return null; }
+}
+function cache<Args extends unknown[], R>(fn: (...args: Args) => Promise<R>): (...args: Args) => Promise<R> {
+  const id = \`c\${++__cacheIdCounter}\`;
+  return function cached(...args: Args): Promise<R> {
+    const store = __getCache();
+    if (!store) return fn(...args);
+    const argsKey = __serialiseArgs(args);
+    if (argsKey === null) return fn(...args);
+    const key = \`\${id}:\${argsKey}\`;
+    const existing = store.entries.get(key);
+    if (existing) return existing as Promise<R>;
+    const result = fn(...args);
+    store.entries.set(key, result);
+    result.catch(() => { store.entries.delete(key); });
+    return result;
+  };
+}
+
 // ─── HTML helpers ─────────────────────────────────────────────────────────────
 function escapeHtml(s: string): string {
   return String(s)
@@ -945,7 +985,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     let appHtml = '';
     const store = await runWithRequestStore(
       { url, pathname, params, query, headers: normHeaders },
-      () => runWithHtmlStore(async () => { appHtml = await renderNode(wrapped, hydrated); }),
+      () => runWithCacheStore(() => runWithHtmlStore(async () => { appHtml = await renderNode(wrapped, hydrated); })),
     );
 
     const pageTitle = resolveTitle(store.titleOps, 'NukeJS');
