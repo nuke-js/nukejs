@@ -17,6 +17,7 @@ npm create nuke@latest
 - [Pages & Routing](#pages--routing)
 - [Layouts](#layouts)
 - [Client Components](#client-components)
+- [Web Workers](#web-workers)
 - [State Management](#state-management)
 - [API Routes](#api-routes)
 - [Middleware](#middleware)
@@ -291,6 +292,65 @@ Children and other React elements can be passed as props — NukeJS serializes t
 // { __re: 'html', tag: 'p', props: { children: 'This content...' } }
 // and reconstructed in the browser before mounting.
 ```
+
+---
+
+## Web Workers
+
+`"use client"` components can create Web Workers using the standard modern bundler pattern — no manual copying of worker files into `app/public/`, and no extra config:
+
+```ts
+"use client";
+
+function makeParserWorker() {
+  return new Worker(new URL("./parser.worker.ts", import.meta.url), {
+    type: "module",
+  });
+}
+```
+
+Any `new URL("./relative/path", import.meta.url)` reachable from a client component is discovered automatically while NukeJS bundles your app. The referenced file is bundled with esbuild as its own entry point, written out with a content hash in its filename, and the `new URL(...)` call is rewritten in place to point at the emitted file — in both `nuke dev` and `nuke build`, under the same `/__worker/<name>-<hash>.js` URL, so app code never has to branch on mode.
+
+### Workers from installed packages
+
+This also works when the worker lives inside a package you installed, either because the package references its own co-located worker internally:
+
+```ts
+// resolved correctly even though voiceClient.js ships inside node_modules
+new URL("./workers/stt-worker.js", import.meta.url)
+```
+
+or because your own code points at a worker a package exports by subpath:
+
+```ts
+new Worker(
+  new URL("monaco-editor/esm/vs/language/json/json.worker.js", import.meta.url),
+  { type: "module" }
+)
+```
+
+Bare specifiers are resolved through Node's own module resolution (honoring that package's `exports`/`main`), so the correct installed copy is found the same way a real `import` of that specifier would find it.
+
+### Overriding the URL
+
+Nothing here gets in the way of supplying your own worker URL at runtime — that's just a plain string, which is never something this rewrite touches:
+
+```ts
+function makeParserWorker(options: { workerUrls?: { parser?: string } } = {}) {
+  if (options.workerUrls?.parser) {
+    return new Worker(options.workerUrls.parser, { type: "module" });
+  }
+  return new Worker(new URL("./parser.worker.ts", import.meta.url), {
+    type: "module",
+  });
+}
+```
+
+If `options.workerUrls.parser` is set, it's always used. Otherwise the bundled worker is resolved automatically.
+
+### What's still out of reach
+
+Only string literals are resolved — a dynamic path (`new URL(someVariable, import.meta.url)`) can't be, since there's nothing to inspect until the code actually runs. And a worker a package never spells out as a specifier anywhere — no relative path, no subpath export, located via some entirely runtime-only scheme — can't be resolved by any static, build-time plugin, for this or any other bundler.
 
 ---
 
@@ -1336,6 +1396,7 @@ dist/
 ├── static/
 │   ├── __n.js              # NukeJS client runtime (React + NukeJS bundled together)
 │   ├── __client-component/ # Bundled "use client" component files
+│   ├── __worker/            # Auto-discovered Web Worker bundles (see Web Workers)
 │   └── <app/public files>  # Copied from app/public/ at build time
 ├── manifest.json   # Route dispatch table
 └── index.mjs       # HTTP server entry point
@@ -1357,6 +1418,7 @@ The build output goes to `.cloudflare/output/`:
 └── static/
     ├── __n.js                  # NukeJS client runtime
     ├── __client-component/     # Bundled "use client" component files
+    ├── __worker/                # Auto-discovered Web Worker bundles (see Web Workers) — unrelated to _worker.mjs above, which is Cloudflare's own deployment unit
     └── <app/public files>      # Copied from app/public/ at build time
 ```
 

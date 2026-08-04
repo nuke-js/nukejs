@@ -18,6 +18,14 @@
  *                                          code splitting. Served automatically
  *                                          from the same split output directory.
  *
+ *   /__worker/<name>-<hash>.js — Bundled Web Worker assets, auto-discovered from
+ *                                `new URL('./x.worker.ts', import.meta.url)`
+ *                                expressions found while bundling components
+ *                                (see worker-assets.ts). Built as a side effect
+ *                                of the split build below and served from a
+ *                                dedicated temp dir, the same way split
+ *                                component chunks are.
+ *
  * Code splitting (dev mode):
  *   Instead of building each component in isolation (which duplicates every shared
  *   dependency), all known components are built together in a single esbuild pass
@@ -43,6 +51,7 @@ import { build } from 'esbuild';
 import type { ServerResponse } from 'http';
 import { log } from './logger';
 import { getComponentCache } from './component-analyzer';
+import { WorkerAssetRegistry, createWorkerUrlPlugin } from './worker-assets';
 
 // ─── Bundle caches ────────────────────────────────────────────────────────────
 
@@ -59,6 +68,13 @@ let nukeBundlePromise:  Promise<string> | null = null;
  * committed to version control.
  */
 const SPLIT_OUT_DIR = path.join(os.tmpdir(), 'nukejs-dev-components');
+
+/**
+ * Temporary output directory for auto-discovered Web Worker bundles in dev.
+ * Served dynamically from serveWorkerAsset below, at the same /__worker/
+ * public path used in production, so app code never has to branch on mode.
+ */
+const WORKER_OUT_DIR = path.join(os.tmpdir(), 'nukejs-dev-workers');
 
 /** True when the split build is current and its output can be served. */
 let splitBuildValid = false;
@@ -104,6 +120,12 @@ async function buildAllComponentsSplit(): Promise<void> {
 
   log.verbose(`[bundler] Split build: ${clientComponents.size} component(s) → ${SPLIT_OUT_DIR}`);
 
+  // Fresh registry per build pass — any worker referenced by a component in
+  // this pass gets (re)bundled at most once, and always reflects current
+  // source (important in dev, where the worker file itself may have just
+  // changed). See worker-assets.ts for how discovery + rewriting works.
+  const workerRegistry = new WorkerAssetRegistry({ outDir: WORKER_OUT_DIR, minify: false });
+
   await build({
     entryPoints,
     bundle:      true,
@@ -121,7 +143,12 @@ async function buildAllComponentsSplit(): Promise<void> {
     define:      { 'process.env.NODE_ENV': '"development"' },
     entryNames:  '[name]',          // cc_abc123.js (stable, no hash)
     chunkNames:  '__chunks/[hash]', // __chunks/ABCDEF.js
+    plugins:     [createWorkerUrlPlugin(workerRegistry)],
   });
+
+  if (workerRegistry.size > 0) {
+    log.verbose(`[bundler] Bundled ${workerRegistry.size} worker asset(s) → ${WORKER_OUT_DIR}`);
+  }
 
   splitBuildValid = true;
   log.verbose('[bundler] Split build complete');
@@ -186,6 +213,37 @@ export async function serveClientComponentBundle(
       res.end('Client component not found');
       return;
     }
+  }
+
+  res.setHeader('Content-Type', 'application/javascript');
+  res.end(fs.readFileSync(outPath));
+}
+
+// ─── Worker assets ────────────────────────────────────────────────────────────
+
+/**
+ * Serves a bundled Web Worker asset from WORKER_OUT_DIR by filename (e.g.
+ * 'parser.worker-4f8a1c2e.js', already stripped of the /__worker/ prefix and
+ * any query string by the caller).
+ *
+ * The file is expected to already exist: it was written to disk as a side
+ * effect of the split build that produced the component bundle referencing
+ * it, and that build is always awaited before its output is served (see
+ * serveClientComponentBundle above), so there is no request that can reach
+ * this handler before the worker file exists on disk.
+ *
+ * Rejects any filename that would resolve outside WORKER_OUT_DIR (defensive
+ * guard against path traversal via a crafted `/__worker/../../etc` request).
+ */
+export async function serveWorkerAsset(fileName: string, res: ServerResponse): Promise<void> {
+  const outPath = path.join(WORKER_OUT_DIR, fileName);
+  const base = WORKER_OUT_DIR.endsWith(path.sep) ? WORKER_OUT_DIR : WORKER_OUT_DIR + path.sep;
+
+  if (!outPath.startsWith(base) || !fs.existsSync(outPath)) {
+    log.error(`Worker asset not found: ${fileName}`);
+    res.statusCode = 404;
+    res.end('Worker asset not found');
+    return;
   }
 
   res.setHeader('Content-Type', 'application/javascript');

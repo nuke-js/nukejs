@@ -10,6 +10,7 @@
  *        /__react.js            — bundled React + ReactDOM (resolved via importmap)
  *        /__n.js                — NukeJS client runtime bundle
  *        /__client-component/*  — on-demand "use client" component bundles
+ *        /__worker/*            — auto-discovered, bundled Web Worker assets
  *        server/**              — API route handlers from serverDir
  *        /**                    — SSR pages from app/pages (lowest priority)
  *   4. Watches for file changes and broadcasts HMR events to connected browsers
@@ -25,13 +26,13 @@ import { ansi, c, log, setDebugLevel, getDebugLevel } from './logger';
 import { loadConfig } from './config';
 import { discoverApiPrefixes, matchApiPrefix, createApiHandler } from './http-server';
 import { loadMiddleware, runMiddleware } from './middleware-loader';
-import { serveReactBundle, serveNukeBundle, serveClientComponentBundle } from './bundler';
+import { serveReactBundle, serveNukeBundle, serveClientComponentBundle, serveWorkerAsset } from './bundler';
 import { serverSideRender } from './ssr';
 import { watchDir, broadcastRestart } from './hmr';
 
 // ─── Environment ──────────────────────────────────────────────────────────────
 
-const isDev   = process.env.ENVIRONMENT !== 'production';
+const isDev = process.env.ENVIRONMENT !== 'production';
 const _startMs = Date.now();
 
 // React must live on globalThis so dynamically-imported page modules can share
@@ -48,7 +49,7 @@ setDebugLevel(config.debug ?? false);
 
 const PAGES_DIR = path.resolve('./app/pages');
 const SERVER_DIR = path.resolve(config.serverDir);
-const PORT       = config.port;
+const PORT = config.port;
 
 log.info('Configuration loaded:');
 log.info(`  - Pages directory: ${PAGES_DIR}`);
@@ -65,7 +66,7 @@ if (isDev) watchDir(path.resolve('./app'), 'App');
 // apiPrefixes is a live, mutable array. In dev, we splice it in-place whenever
 // the server directory changes so handlers always see the latest routes without
 // a full restart.
-const apiPrefixes    = discoverApiPrefixes(SERVER_DIR);
+const apiPrefixes = discoverApiPrefixes(SERVER_DIR);
 const handleApiRoute = createApiHandler({ apiPrefixes, port: PORT, isDev });
 
 log.info(`API prefixes discovered: ${apiPrefixes.length === 0 ? 'none' : ''}`);
@@ -142,6 +143,11 @@ const server = http.createServer(async (req, res) => {
         res,
       );
 
+    // Auto-discovered Web Worker bundles — see worker-assets.ts. Built as a
+    // side effect of the split component build above and served by filename.
+    if (url.startsWith('/__worker/'))
+      return await serveWorkerAsset(url.slice('/__worker/'.length).split('?')[0], res);
+
     // ── Server routes ───────────────────────────────────────────────────────
     // API routes from serverDir — checked after framework files, before pages.
     if (matchApiPrefix(url, apiPrefixes))
@@ -183,10 +189,10 @@ function tryListen(port: number): Promise<number> {
  * Compatible with CMD, PowerShell, and all ANSI-capable terminals.
  */
 function printStartupBanner(port: number, configuredPort: number, startMs: number): void {
-  const url   = `http://localhost:${port}`;
+  const url = `http://localhost:${port}`;
   const level = getDebugLevel();
   const elapsed = Date.now() - startMs;
-  const keyW  = 5; // width of widest key label
+  const keyW = 5; // width of widest key label
 
   /** Strips ANSI codes to measure visible length. */
   const visible = (s: string) => s.replace(/\x1b\[[\d;]*m/g, '').length;
@@ -206,9 +212,9 @@ function printStartupBanner(port: number, configuredPort: number, startMs: numbe
       : c('cyan', url, true),
   );
   row('Debug',
-    level === false ? c('gray',   'off')           :
-    level === true  ? c('green',  'verbose')       :
-                      c('yellow', String(level)));
+    level === false ? c('gray', 'off') :
+      level === true ? c('green', 'verbose') :
+        c('yellow', String(level)));
   console.log('');
 }
 

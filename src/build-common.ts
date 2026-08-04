@@ -22,6 +22,7 @@ import { randomBytes }            from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { build }                  from 'esbuild';
 import { findClientComponentsInTree } from './component-analyzer';
+import { WorkerAssetRegistry, createWorkerUrlPlugin } from './worker-assets';
 
 // ─── Node built-in externals ──────────────────────────────────────────────────
 
@@ -1166,10 +1167,19 @@ export async function bundlePageHandler(opts: PageBundleOptions): Promise<string
  *     cc_abc123.js        ← component entry (tiny, just re-exports)
  *     cc_def456.js        ← component entry
  *     __chunks/HASH.js    ← shared chunk (radix-ui, clsx, etc.)
+ *   __worker/
+ *     name-HASH.js        ← auto-discovered Web Worker bundle(s), see below
  *
  * The browser's native ESM resolver handles the chunk imports automatically —
  * no runtime changes needed.  The chunk is fetched once and cached by the
  * browser, regardless of how many components import it.
+ *
+ * Any component in globalRegistry that contains a
+ * `new URL('./x.worker.ts', import.meta.url)` expression gets that worker
+ * automatically discovered, bundled, and emitted to __worker/ with a content
+ * hash in the filename — see worker-assets.ts. The expression is rewritten
+ * in place to point at the emitted file, so no manual copying into
+ * app/public/ and no extra config is required for the common case.
  */
 export async function bundleClientComponents(
   globalRegistry: Map<string, string>,
@@ -1180,6 +1190,13 @@ export async function bundleClientComponents(
 
   const outDir = path.join(staticDir, '__client-component');
   fs.mkdirSync(outDir, { recursive: true });
+
+  // Shared across both passes below so a worker referenced by several
+  // components (or reached from both the browser and the SSR prerender
+  // build) is only ever bundled once.
+  const workerOutDir = path.join(staticDir, '__worker');
+  const workerRegistry = new WorkerAssetRegistry({ outDir: workerOutDir, minify: true });
+  const workerPlugin = createWorkerUrlPlugin(workerRegistry);
 
   // ── Pass 1: single split browser build for all components ────────────────
   // esbuild extracts any module imported by 2+ entry points into a shared
@@ -1206,9 +1223,13 @@ export async function bundleClientComponents(
     define:      { 'process.env.NODE_ENV': '"production"' },
     entryNames:  '[name]',        // cc_abc123.js (no hash on entries)
     chunkNames:  '__chunks/[hash]', // __chunks/ABCDEF.js
+    plugins:     [workerPlugin],
   });
 
   console.log(`  bundled   ${globalRegistry.size} client component(s) → ${path.relative(process.cwd(), outDir)}/`);
+  if (workerRegistry.size > 0) {
+    console.log(`  bundled   ${workerRegistry.size} worker asset(s) → ${path.relative(process.cwd(), workerOutDir)}/`);
+  }
 
   // ── Pass 2: SSR pre-render each component individually ───────────────────
   // Code splitting is a browser-only concern; SSR bundles are still built
@@ -1231,6 +1252,12 @@ export async function bundleClientComponents(
         packages:    'external',
         define:      { 'process.env.NODE_ENV': '"production"' },
         write:       false,
+        // Same registry as Pass 1 — any worker already bundled there is
+        // reused from cache. Keeps this SSR-only bundle's source consistent
+        // with the browser bundle in case any worker-referencing code path
+        // is reachable during prerendering (it also means, if it ever is,
+        // `new URL(...)` won't throw for pointing at a moved temp file).
+        plugins:     [workerPlugin],
       });
       fs.writeFileSync(ssrTmp, ssrResult.outputFiles[0].text);
 
