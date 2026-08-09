@@ -31,10 +31,6 @@ export { cache } from './cache-store';
 
 export { default as Link } from './Link';
 
-// ─── Rendering content outside the file-based page router ─────────────────
-export { renderComponent } from './render-component';
-export type { RenderComponentOptions } from './render-component';
-
 // ─── Client runtime (browser bootstrap) ────────────────────────────────────
 export { setupLocationChangeMonitor, initRuntime } from './bundle';
 export type { RuntimeData } from './bundle';

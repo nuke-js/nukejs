@@ -40,24 +40,11 @@ import { createElement } from 'react';
 import { pathToFileURL } from 'url';
 import { tsImport } from 'tsx/esm/api';
 import type { ServerResponse } from 'http';
-import { log, getDebugLevel, type DebugLevel } from './logger';
+import { log } from './logger';
 import { matchRoute, findLayoutsForRoute } from './router';
-import { findClientComponentsInTree } from './component-analyzer';
-import { renderElementToHtml, type RenderContext } from './renderer';
-import { runWithRequestStore, normaliseHeaders, sanitiseHeaders } from './request-store';
-import { runWithCacheStore } from './cache-store';
+import { findClientComponentsInTree, getComponentCache } from './component-analyzer';
+import { renderDocument } from './render-document';
 import type { IncomingMessage } from 'http';
-import {
-  runWithHtmlStore,
-  resolveTitle,
-  type HtmlStore,
-  type HtmlAttrs,
-  type BodyAttrs,
-  type MetaTag,
-  type LinkTag,
-  type ScriptTag,
-  type StyleTag,
-} from './html-store';
 
 // ─── Layout wrapping ──────────────────────────────────────────────────────────
 
@@ -79,245 +66,6 @@ async function wrapWithLayouts(pageElement: any, layoutPaths: string[]): Promise
     element = createElement(LayoutComponent, { children: element });
   }
   return element;
-}
-
-// ─── Debug level conversion ───────────────────────────────────────────────────
-
-/**
- * Converts the server-side DebugLevel to the string format expected by the
- * browser's makeLogger() function in bundle.ts.
- */
-function toClientDebugLevel(level: DebugLevel): string {
-  if (level === true)    return 'verbose';
-  if (level === 'info')  return 'info';
-  if (level === 'error') return 'error';
-  return 'silent';
-}
-
-// ─── HTML serialization helpers ───────────────────────────────────────────────
-
-function escapeAttr(str: string): string {
-  return str.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
-}
-
-/** Serializes an attribute map to `key="value" …`, omitting undefined/false values. */
-function renderAttrs(attrs: Record<string, string | boolean | undefined>): string {
-  return Object.entries(attrs)
-    .filter(([, v]) => v !== undefined && v !== false)
-    .map(([k, v]) => v === true ? k : `${k}="${escapeAttr(String(v))}"`)
-    .join(' ');
-}
-
-/** Returns `<tag attrs>` or `<tag>` depending on whether attrs are non-empty. */
-function openTag(tag: string, attrs: Record<string, string | undefined>): string {
-  const str = renderAttrs(attrs);
-  return str ? `<${tag} ${str}>` : `<${tag}>`;
-}
-
-// ─── Head tag renderers ───────────────────────────────────────────────────────
-
-function metaKey(k: string): string {
-  return k === 'httpEquiv' ? 'http-equiv' : k;
-}
-
-function linkKey(k: string): string {
-  if (k === 'hrefLang')    return 'hreflang';
-  if (k === 'crossOrigin') return 'crossorigin';
-  return k;
-}
-
-function renderMetaTag(tag: MetaTag): string {
-  const attrs: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(tag)) if (v !== undefined) attrs[metaKey(k)] = v;
-  return `  <meta ${renderAttrs(attrs)} />`;
-}
-
-function renderLinkTag(tag: LinkTag): string {
-  const attrs: Record<string, string | undefined> = {};
-  for (const [k, v] of Object.entries(tag)) if (v !== undefined) attrs[linkKey(k)] = v;
-  return `  <link ${renderAttrs(attrs)} />`;
-}
-
-function renderScriptTag(tag: ScriptTag): string {
-  const attrs: Record<string, string | boolean | undefined> = {
-    src:         tag.src,
-    type:        tag.type,
-    crossorigin: tag.crossOrigin,
-    integrity:   tag.integrity,
-    defer:       tag.defer,
-    async:       tag.async,
-    nomodule:    tag.noModule,
-  };
-  const attrStr = renderAttrs(attrs);
-  const open    = attrStr ? `<script ${attrStr}>` : '<script>';
-  return `  ${open}${tag.src ? '' : (tag.content ?? '')}</script>`;
-}
-
-function renderStyleTag(tag: StyleTag): string {
-  const media = tag.media ? ` media="${escapeAttr(tag.media)}"` : '';
-  return `  <style${media}>${tag.content ?? ''}</style>`;
-}
-
-/**
- * Renders all useHtml()-sourced head tags wrapped in <!--n-head--> sentinels.
- * Scripts with position='body' are excluded here — they go in renderManagedBodyScripts().
- * Returns an empty array when none of the stores have any tags (no sentinels
- * emitted for pages that don't call useHtml).
- */
-function renderManagedHeadTags(store: HtmlStore): string[] {
-  const headScripts = store.script.filter(s => (s.position ?? 'head') === 'head');
-  const tags = [
-    ...store.meta.map(renderMetaTag),
-    ...store.link.map(renderLinkTag),
-    ...store.style.map(renderStyleTag),
-    ...headScripts.map(renderScriptTag),
-  ];
-  if (tags.length === 0) return [];
-  return ['  <!--n-head-->', ...tags, '  <!--/n-head-->'];
-}
-
-/**
- * Renders all useHtml()-sourced scripts with position='body', wrapped in
- * <!--n-body-scripts-->…<!--/n-body-scripts--> sentinels.
- * Injected just before </body> so scripts execute after page content is in the DOM.
- * Returns an empty array when there are no body-position scripts.
- */
-function renderManagedBodyScripts(store: HtmlStore): string[] {
-  const bodyScripts = store.script.filter(s => s.position === 'body');
-  if (bodyScripts.length === 0) return [];
-  return ['  <!--n-body-scripts-->', ...bodyScripts.map(renderScriptTag), '  <!--/n-body-scripts-->'];
-}
-
-// ─── Core render helper ───────────────────────────────────────────────────────
-
-/**
- * Document assembly, factored out of renderFile so it can be driven by
- * something other than a route match — see render-component.ts. Always
- * server-renders the element to markup (that's what makes the response
- * SEO-friendly on its own, independent of hydration); registryEntryFiles
- * is only for finding which parts of that markup should also hydrate.
- */
-export interface RenderDocumentOptions {
-  /** File(s) to seed "use client" discovery from (component-analyzer walks each one's import tree) — typically the page/component file, plus any layouts. */
-  registryEntryFiles: string[];
-  /** Base dir hydrate IDs are hashed relative to. */
-  pagesDir: string;
-  /** The already-wrapped element to render. */
-  element: unknown;
-  url: string;
-  params?: Record<string, string | string[]>;
-  query?: Record<string, string | string[]>;
-  headers?: Record<string, string | string[] | undefined>;
-  isDev?: boolean;
-  skipClientSSR?: boolean;
-  /** Used only if the tree never calls useHtml({ title }). */
-  defaultTitle?: string;
-}
-
-export async function renderDocument(options: RenderDocumentOptions): Promise<string> {
-  const {
-    registryEntryFiles,
-    pagesDir,
-    element,
-    url,
-    params = {},
-    query = {},
-    headers = {},
-    isDev = false,
-    skipClientSSR = false,
-    defaultTitle = 'NukeJS',
-  } = options;
-
-  const cleanUrl = url.split('?')[0];
-
-  const normHeaders = normaliseHeaders(headers);
-  const safeHeaders = sanitiseHeaders(headers);
-
-  // ── Client component discovery ───────────────────────────────────────────────
-  const registry = new Map<string, string>();
-  for (const entryFile of registryEntryFiles)
-    for (const [id, p] of findClientComponentsInTree(entryFile, pagesDir))
-      registry.set(id, p);
-
-  // ── Rendering ─────────────────────────────────────────────────────────────────
-  const ctx: RenderContext = { registry, hydrated: new Set(), skipClientSSR };
-
-  let appHtml = '';
-  const store: HtmlStore = await runWithRequestStore(
-    {
-      url,
-      pathname: cleanUrl,
-      params,
-      query,
-      headers:  normHeaders,
-    },
-    () => runWithCacheStore(() => runWithHtmlStore(async () => {
-      appHtml = await renderElementToHtml(element, ctx);
-    })),
-  );
-
-  // ── Head assembly ─────────────────────────────────────────────────────────────
-  const pageTitle = resolveTitle(store.titleOps, defaultTitle);
-
-  const headLines: string[] = [
-    '  <meta charset="utf-8" />',
-    '  <meta name="viewport" content="width=device-width, initial-scale=1" />',
-    `  <title>${escapeAttr(pageTitle)}</title>`,
-    ...renderManagedHeadTags(store),
-  ];
-
-  // ── Runtime data blob ─────────────────────────────────────────────────────────
-  const runtimeData = JSON.stringify({
-    hydrateIds: [...ctx.hydrated],
-    allIds:     [...registry.keys()],
-    url,
-    params,
-    query,
-    headers: safeHeaders,
-    debug: toClientDebugLevel(getDebugLevel()),
-  })
-    .replace(/</g, '\\u003c')
-    .replace(/>/g, '\\u003e')
-    .replace(/&/g, '\\u0026');
-
-  // ── Body scripts ──────────────────────────────────────────────────────────────
-  const bodyScriptLines = renderManagedBodyScripts(store);
-  const bodyScriptsHtml = bodyScriptLines.length > 0
-    ? '\n' + bodyScriptLines.join('\n') + '\n'
-    : '';
-
-  // ── Full document ─────────────────────────────────────────────────────────────
-  return `<!DOCTYPE html>
-${openTag('html', store.htmlAttrs)}
-<head>
-${headLines.join('\n')}
-</head>
-${openTag('body', store.bodyAttrs)}
-  <div id="app">${appHtml}</div>
-
-  <script id="__n_data" type="application/json">${runtimeData}</script>
-
-  <script type="importmap">
-{
-  "imports": {
-    "react":             "/__react.js",
-    "react-dom/client":  "/__react.js",
-    "react/jsx-runtime": "/__react.js",
-    "nukejs":            "/__n.js"
-  }
-}
-  </script>
-
-  <script type="module">
-    await import('react');
-    const { initRuntime } = await import('nukejs');
-    const data = JSON.parse(document.getElementById('__n_data').textContent);
-    initRuntime(data);
-  </script>
-
-  ${isDev ? '<script type="module" src="/__hmr.js"></script>' : ''}
-${bodyScriptsHtml}</body>
-</html>`;
 }
 
 /**
@@ -357,10 +105,19 @@ async function renderFile(
     layoutPaths,
   );
 
+  // ── Client component discovery ──────────────────────────────────────────────
+  // Reading source files off disk is only safe here (the dev server, a real
+  // Node process with the source tree present) — see render-document.ts for
+  // why renderDocument() itself never does this discovery on its own.
+  const clientRegistry = new Map<string, string>();
+  for (const entryFile of [filePath, ...layoutPaths])
+    for (const [id, p] of findClientComponentsInTree(entryFile, pagesDir))
+      clientRegistry.set(id, p);
+
   const html = await renderDocument({
-    registryEntryFiles: [filePath, ...layoutPaths],
-    pagesDir,
     element: wrappedElement,
+    clientRegistry,
+    resolveComponentCache: getComponentCache,
     url,
     params,
     query: queryParams,

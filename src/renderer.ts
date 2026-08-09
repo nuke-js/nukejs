@@ -21,13 +21,24 @@
  *                 which components to hydrate on this specific request.
  *   skipClientSSR — When true (HMR request), client components emit an empty
  *                 marker instead of running renderToString (faster dev reload).
+ *   getComponentCache — Resolves the id→ComponentInfo cache used to identify
+ *                 client-component boundaries. Injected rather than imported
+ *                 directly so this module never has a hard dependency on
+ *                 component-analyzer.ts (which touches fs/path — see below).
+ *
+ * NOTE ON THE INDIRECTION ABOVE:
+ *   component-analyzer.ts reads and hashes files off disk, so it can never be
+ *   part of a browser/Cloudflare-Worker bundle. renderComponent() (see
+ *   render-component.ts, exported from 'nukejs/server') reuses this same
+ *   renderer for pure-SSR rendering outside app/pages, with an empty registry
+ *   and no cache resolver — so this file must not statically import anything
+ *   fs-touching, even for code paths that only run when registry is non-empty.
  */
 
-import path from 'path';
 import { createElement, Fragment } from 'react';
 import { renderToString } from 'react-dom/server';
 import { log } from './logger';
-import { getComponentCache } from './component-analyzer';
+import type { ComponentInfo } from './component-analyzer';
 import { escapeHtml } from './utils';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -39,6 +50,13 @@ export interface RenderContext {
   hydrated:       Set<string>;
   /** When true, skip renderToString for client components (faster HMR). */
   skipClientSSR?: boolean;
+  /**
+   * Resolves the client-component cache. Omitted when there's no file-based
+   * registry to look entries up against (e.g. renderComponent() outside
+   * app/pages) — in that case `registry` is always empty anyway, so the
+   * lookup loops below never run, but the *type* stays real either way.
+   */
+  getComponentCache?: () => Map<string, ComponentInfo>;
 }
 
 // ─── Wrapper attribute helpers ────────────────────────────────────────────────
@@ -238,7 +256,7 @@ async function renderFunctionComponent(
   props: any,
   ctx: RenderContext,
 ): Promise<string> {
-  const componentCache = getComponentCache();
+  const componentCache = ctx.getComponentCache ? ctx.getComponentCache() : new Map<string, ComponentInfo>();
 
   // Check whether this component function is a registered client component.
   // We prefer an identity tag stamped onto the function object itself (see
@@ -277,7 +295,7 @@ async function renderFunctionComponent(
       // without a mismatch. See prepareProps() for details.
       const { real: hydrationSafeProps, json: serializedProps } =
         await prepareProps(componentProps, ctx);
-      log.verbose(`Client component rendered for hydration: ${id} (${path.basename(filePath)})`);
+      log.verbose(`Client component rendered for hydration: ${id} (${filePath.split(/[\\/]/).pop()})`);
 
       // Optionally SSR the component so the initial HTML is meaningful
       // (improves perceived performance and avoids layout shift).
@@ -407,7 +425,7 @@ async function prepareElement(element: any, ctx: RenderContext): Promise<{ real:
   }
 
   if (typeof type === 'function') {
-    const componentCache = getComponentCache();
+    const componentCache = ctx.getComponentCache ? ctx.getComponentCache() : new Map<string, ComponentInfo>();
     for (const [id, filePath] of ctx.registry.entries()) {
       const info = componentCache.get(filePath);
       if (!info?.isClientComponent) continue;
