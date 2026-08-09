@@ -191,55 +191,52 @@ function renderManagedBodyScripts(store: HtmlStore): string[] {
 // ─── Core render helper ───────────────────────────────────────────────────────
 
 /**
- * Renders a specific page file and writes the full HTML response.
- * Shared by the normal render path and the _404/_500 error page fallbacks.
+ * Document assembly, factored out of renderFile so it can be driven by
+ * something other than a route match — see render-component.ts. Always
+ * server-renders the element to markup (that's what makes the response
+ * SEO-friendly on its own, independent of hydration); registryEntryFiles
+ * is only for finding which parts of that markup should also hydrate.
  */
-async function renderFile(
-  filePath:      string,
-  params:        Record<string, string | string[]>,
-  url:           string,
-  pagesDir:      string,
-  isDev:         boolean,
-  res:           ServerResponse,
-  req:           IncomingMessage | undefined,
-  statusCode:    number,
-  skipClientSSR: boolean,
-): Promise<void> {
+export interface RenderDocumentOptions {
+  /** File(s) to seed "use client" discovery from (component-analyzer walks each one's import tree) — typically the page/component file, plus any layouts. */
+  registryEntryFiles: string[];
+  /** Base dir hydrate IDs are hashed relative to. */
+  pagesDir: string;
+  /** The already-wrapped element to render. */
+  element: unknown;
+  url: string;
+  params?: Record<string, string | string[]>;
+  query?: Record<string, string | string[]>;
+  headers?: Record<string, string | string[] | undefined>;
+  isDev?: boolean;
+  skipClientSSR?: boolean;
+  /** Used only if the tree never calls useHtml({ title }). */
+  defaultTitle?: string;
+}
+
+export async function renderDocument(options: RenderDocumentOptions): Promise<string> {
+  const {
+    registryEntryFiles,
+    pagesDir,
+    element,
+    url,
+    params = {},
+    query = {},
+    headers = {},
+    isDev = false,
+    skipClientSSR = false,
+    defaultTitle = 'NukeJS',
+  } = options;
+
   const cleanUrl = url.split('?')[0];
 
-  // ── Query string parsing ─────────────────────────────────────────────────────
-  const searchParams = new URL(url, 'http://localhost').searchParams;
-  const queryParams: Record<string, string | string[]> = {};
-  searchParams.forEach((_, k) => {
-    if (!(k in params)) {
-      const all = searchParams.getAll(k);
-      queryParams[k] = all.length > 1 ? all : all[0];
-    }
-  });
-  const mergedParams = { ...queryParams, ...params };
-
-  // ── Headers ──────────────────────────────────────────────────────────────────
-  const rawHeaders  = req?.headers ?? {};
-  const normHeaders = normaliseHeaders(rawHeaders as Record<string, string | string[] | undefined>);
-  const safeHeaders = sanitiseHeaders(rawHeaders as Record<string, string | string[] | undefined>);
-
-  // ── Module import ─────────────────────────────────────────────────────────────
-  const layoutPaths = findLayoutsForRoute(filePath, pagesDir);
-  const { default: PageComponent } = await tsImport(
-    pathToFileURL(filePath).href,
-    { parentURL: import.meta.url },
-  );
-  const wrappedElement = await wrapWithLayouts(
-    createElement(PageComponent, mergedParams),
-    layoutPaths,
-  );
+  const normHeaders = normaliseHeaders(headers);
+  const safeHeaders = sanitiseHeaders(headers);
 
   // ── Client component discovery ───────────────────────────────────────────────
   const registry = new Map<string, string>();
-  for (const [id, p] of findClientComponentsInTree(filePath, pagesDir))
-    registry.set(id, p);
-  for (const layoutPath of layoutPaths)
-    for (const [id, p] of findClientComponentsInTree(layoutPath, pagesDir))
+  for (const entryFile of registryEntryFiles)
+    for (const [id, p] of findClientComponentsInTree(entryFile, pagesDir))
       registry.set(id, p);
 
   // ── Rendering ─────────────────────────────────────────────────────────────────
@@ -251,16 +248,16 @@ async function renderFile(
       url,
       pathname: cleanUrl,
       params,
-      query:    queryParams,
+      query,
       headers:  normHeaders,
     },
     () => runWithCacheStore(() => runWithHtmlStore(async () => {
-      appHtml = await renderElementToHtml(wrappedElement, ctx);
+      appHtml = await renderElementToHtml(element, ctx);
     })),
   );
 
   // ── Head assembly ─────────────────────────────────────────────────────────────
-  const pageTitle = resolveTitle(store.titleOps, 'NukeJS');
+  const pageTitle = resolveTitle(store.titleOps, defaultTitle);
 
   const headLines: string[] = [
     '  <meta charset="utf-8" />',
@@ -275,7 +272,7 @@ async function renderFile(
     allIds:     [...registry.keys()],
     url,
     params,
-    query:   queryParams,
+    query,
     headers: safeHeaders,
     debug: toClientDebugLevel(getDebugLevel()),
   })
@@ -290,7 +287,7 @@ async function renderFile(
     : '';
 
   // ── Full document ─────────────────────────────────────────────────────────────
-  const html = `<!DOCTYPE html>
+  return `<!DOCTYPE html>
 ${openTag('html', store.htmlAttrs)}
 <head>
 ${headLines.join('\n')}
@@ -321,6 +318,57 @@ ${openTag('body', store.bodyAttrs)}
   ${isDev ? '<script type="module" src="/__hmr.js"></script>' : ''}
 ${bodyScriptsHtml}</body>
 </html>`;
+}
+
+/**
+ * Renders a specific page file and writes the full HTML response.
+ * Shared by the normal render path and the _404/_500 error page fallbacks.
+ */
+async function renderFile(
+  filePath:      string,
+  params:        Record<string, string | string[]>,
+  url:           string,
+  pagesDir:      string,
+  isDev:         boolean,
+  res:           ServerResponse,
+  req:           IncomingMessage | undefined,
+  statusCode:    number,
+  skipClientSSR: boolean,
+): Promise<void> {
+  // ── Query string parsing ─────────────────────────────────────────────────────
+  const searchParams = new URL(url, 'http://localhost').searchParams;
+  const queryParams: Record<string, string | string[]> = {};
+  searchParams.forEach((_, k) => {
+    if (!(k in params)) {
+      const all = searchParams.getAll(k);
+      queryParams[k] = all.length > 1 ? all : all[0];
+    }
+  });
+  const mergedParams = { ...queryParams, ...params };
+
+  // ── Module import ─────────────────────────────────────────────────────────────
+  const layoutPaths = findLayoutsForRoute(filePath, pagesDir);
+  const { default: PageComponent } = await tsImport(
+    pathToFileURL(filePath).href,
+    { parentURL: import.meta.url },
+  );
+  const wrappedElement = await wrapWithLayouts(
+    createElement(PageComponent, mergedParams),
+    layoutPaths,
+  );
+
+  const html = await renderDocument({
+    registryEntryFiles: [filePath, ...layoutPaths],
+    pagesDir,
+    element: wrappedElement,
+    url,
+    params,
+    query: queryParams,
+    headers: req?.headers ?? {},
+    isDev,
+    skipClientSSR,
+    defaultTitle: 'NukeJS',
+  });
 
   res.statusCode = statusCode;
   res.setHeader('Content-Type', 'text/html');
