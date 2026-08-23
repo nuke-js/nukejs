@@ -52,20 +52,43 @@ export function setupLocationChangeMonitor(): void {
   const dispatch = (href?: any) =>
     window.dispatchEvent(new CustomEvent('locationchange', { detail: { href } }));
 
+  // Tracks the last pathname+search (fragment excluded) we navigated to, so a
+  // 'popstate' event caused purely by an in-page anchor click (e.g.
+  // <a href="#n-5">) can be told apart from a real route change. Clicking a
+  // same-document fragment link fires 'popstate' in addition to 'hashchange',
+  // but it isn't a route change — dispatching a full SPA re-navigation for it
+  // was re-rendering the page and running window.scrollTo(0, 0), which is
+  // what reset the scroll position back to the top instead of letting the
+  // browser scroll to the target element.
+  let lastPath = window.location.pathname + window.location.search;
+
   window.history.pushState = function (...args) {
     originalPushState(...args);
+    lastPath = window.location.pathname + window.location.search;
     dispatch(args[2]); // args[2] is the URL
   };
 
   window.history.replaceState = function (...args) {
     originalReplaceState(...args);
+    lastPath = window.location.pathname + window.location.search;
     dispatch(args[2]);
   };
 
   // Back/forward navigation via the browser's native UI.
   // Include search so back/forward navigation to URLs like /users?page=2
   // fetches the correct resource instead of the bare pathname.
-  window.addEventListener('popstate', () => dispatch(window.location.pathname + window.location.search));
+  window.addEventListener('popstate', () => {
+    const currentPath = window.location.pathname + window.location.search;
+    if (currentPath === lastPath) {
+      // Only the fragment changed — no route change, so skip the SPA
+      // re-render entirely and let the browser handle scrolling to the
+      // anchor (or restoring scroll position on hash-only back/forward) on
+      // its own.
+      return;
+    }
+    lastPath = currentPath;
+    dispatch(currentPath);
+  });
 }
 
 // ─── Logger ───────────────────────────────────────────────────────────────────
