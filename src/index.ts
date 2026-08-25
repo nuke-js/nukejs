@@ -31,6 +31,8 @@ export { cache } from './cache-store';
 
 export { default as Link } from './Link';
 
+export { default as Img } from './Img';
+
 // ─── Client runtime (browser bootstrap) ────────────────────────────────────
 export { setupLocationChangeMonitor, initRuntime } from './bundle';
 export type { RuntimeData } from './bundle';
