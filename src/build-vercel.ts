@@ -35,6 +35,7 @@ import {
   buildClientComponentTagImports,
   buildCombinedBundle,
   copyPublicFiles,
+  FALLBACK_ERROR_PAGE_JS,
 } from './build-common';
 
 // ─── Output directories ───────────────────────────────────────────────────────
@@ -254,8 +255,8 @@ function makePagesDispatcherSource(
     : '';
 
   const notFoundHandler = errorAdapters.adapter404
-    ? `  try { return await __error_404__(req, res); } catch(e) { console.error('[_404 error]', e); }`
-    : `  res.statusCode = 404;\n  res.setHeader('Content-Type', 'text/plain; charset=utf-8');\n  res.end('Not Found');`;
+    ? `  try { return await __error_404__(req, res); } catch(e) { console.error('[_404 error]', e); __nukeSendErrorPage__(res, 404, undefined, undefined, __NUKE_DEV__); }`
+    : `  __nukeSendErrorPage__(res, 404, undefined, undefined, __NUKE_DEV__);`;
 
   const clientErrorHandler = errorAdapters.adapter500
     ? `    try {
@@ -265,22 +266,34 @@ function makePagesDispatcherSource(
       if (stack) eq.set('__errorStack', stack);
       req.url = '/_500?' + eq.toString();
       return await __error_500__(req, res);
-    } catch(e) { console.error('[_500 client error]', e); }`
-    : `    res.statusCode = 500;\n    res.setHeader('Content-Type', 'text/plain; charset=utf-8');\n    res.end('Internal Server Error');`;
+    } catch(e) {
+      console.error('[_500 client error]', e);
+      __nukeSendErrorPage__(res, 500, url.searchParams.get('__clientError') || 'Client error', url.searchParams.get('__clientStack') || undefined, __NUKE_DEV__);
+    }`
+    : `    __nukeSendErrorPage__(res, 500, url.searchParams.get('__clientError') || 'Client error', url.searchParams.get('__clientStack') || undefined, __NUKE_DEV__);`;
 
   const errorHandler = errorAdapters.adapter500
-    ? `    try {
+    ? `    {
       const errMsg    = err instanceof Error ? err.message : String(err);
       const errStack  = err instanceof Error ? err.stack   : undefined;
       const errStatus = err?.status ?? err?.statusCode;
-      const eq = new URLSearchParams();
-      eq.set('__errorMessage', errMsg);
-      if (errStack)  eq.set('__errorStack',  errStack);
-      if (errStatus) eq.set('__errorStatus', String(errStatus));
-      req.url = '/_500?' + eq.toString();
-      return await __error_500__(req, res);
-    } catch(e) { console.error('[_500 error]', e); }`
-    : `    res.statusCode = 500;\n    res.setHeader('Content-Type', 'text/plain; charset=utf-8');\n    res.end('Internal Server Error');`;
+      try {
+        const eq = new URLSearchParams();
+        eq.set('__errorMessage', errMsg);
+        if (errStack)  eq.set('__errorStack',  errStack);
+        if (errStatus) eq.set('__errorStatus', String(errStatus));
+        req.url = '/_500?' + eq.toString();
+        return await __error_500__(req, res);
+      } catch(e) {
+        console.error('[_500 error]', e);
+        __nukeSendErrorPage__(res, 500, errMsg, errStack, __NUKE_DEV__);
+      }
+    }`
+    : `    {
+      const errMsg   = err instanceof Error ? err.message : String(err);
+      const errStack = err instanceof Error ? err.stack   : undefined;
+      __nukeSendErrorPage__(res, 500, errMsg, errStack, __NUKE_DEV__);
+    }`;
 
   return `\
 import type { IncomingMessage, ServerResponse } from 'http';
@@ -288,6 +301,9 @@ ${imports}
 ${error404Import}
 ${error500Import}
 ${middlewareImport}
+
+const __NUKE_DEV__ = process.env.NODE_ENV !== 'production';
+${FALLBACK_ERROR_PAGE_JS}
 
 const ROUTES: Array<{
   regex:    string;

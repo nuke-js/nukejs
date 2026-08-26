@@ -247,10 +247,18 @@ const activeRoots: ReactRoot[] = [];
 // ─── Client error navigation ──────────────────────────────────────────────────
 
 /**
- * Navigates to the current page with `__clientError` / `__clientStack` query
- * params so the server renders `_500.tsx` in-place via SPA navigation.
- * Debounced — only the first error per page fires; subsequent ones are ignored
- * while navigation is in flight, and we never navigate if already on an error URL.
+ * Navigates to the current page with `__clientError` / `__clientStack` /
+ * `__clientStatus` query params so the server renders the matching
+ * `_<status>.tsx` page (or its own built-in fallback) in-place via SPA
+ * navigation. Debounced — only the first error per page fires; subsequent
+ * ones are ignored while navigation is in flight, and we never navigate if
+ * already on an error URL.
+ *
+ * This is a *soft* navigation (see setupNavigation below): the server
+ * always answers with real `text/html`, so the response is parsed and
+ * swapped into #app in place. Nothing here forces a hard `window.location`
+ * change — that only happens as a last-resort fallback inside
+ * setupNavigation if the fetch itself fails or returns non-HTML.
  */
 let clientErrorPending = false;
 
@@ -261,10 +269,12 @@ function navigateToClientError(err: unknown): void {
   clientErrorPending = true;
   const message = err instanceof Error ? err.message : String(err);
   const stack   = err instanceof Error && err.stack ? err.stack : undefined;
+  const status  = err && typeof err === 'object' && 'status' in err ? (err as any).status : undefined;
 
   const params = new URLSearchParams();
   params.set('__clientError', message);
-  if (stack) params.set('__clientStack', stack);
+  if (stack)  params.set('__clientStack', stack);
+  if (status) params.set('__clientStatus', String(status));
 
   window.dispatchEvent(new CustomEvent('locationchange', {
     detail: { href: window.location.pathname + '?' + params.toString() },

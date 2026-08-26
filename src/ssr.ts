@@ -44,6 +44,7 @@ import { log } from './logger';
 import { matchRoute, findLayoutsForRoute } from './router';
 import { findClientComponentsInTree, getComponentCache } from './component-analyzer';
 import { renderDocument } from './render-document';
+import { renderFallbackErrorPage } from './error-page';
 import type { IncomingMessage } from 'http';
 
 // ─── Layout wrapping ──────────────────────────────────────────────────────────
@@ -158,7 +159,8 @@ function serializeError(err: unknown): Record<string, string | string[]> {
 }
 
 /**
- * Attempts to render `_404.tsx` or `_500.tsx` from pagesDir.
+ * Attempts to render `_<statusCode>.tsx` from pagesDir (e.g. `_404.tsx`,
+ * `_500.tsx`, or any other status-specific page the project defines).
  * Returns true if the error page was found and rendered, false otherwise.
  */
 async function tryRenderErrorPage(
@@ -184,6 +186,57 @@ async function tryRenderErrorPage(
   }
 }
 
+/**
+ * Last line of defence: writes a self-contained HTML error page directly
+ * to `res`, with no dependency on the project's pages/layouts/client
+ * bundles. Used whenever the project doesn't provide a `_<statusCode>.tsx`
+ * page (or that page itself throws while rendering).
+ *
+ * This intentionally always sends `text/html` — the client's SPA
+ * navigation (bundle.ts) only falls back to a full-page reload for
+ * non-HTML responses, so sending real HTML here means errors render
+ * in place instead of "redirecting to nowhere".
+ */
+function sendFallbackErrorPage(
+  res:        ServerResponse,
+  statusCode: number,
+  error?:     unknown,
+  isDev       = false,
+): void {
+  const props = error != null ? serializeError(error) : {};
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.end(renderFallbackErrorPage({
+    statusCode,
+    message: props.errorMessage as string | undefined,
+    stack:   props.errorStack as string | undefined,
+    isDev,
+  }));
+}
+
+/**
+ * Tries the project's `_<statusCode>.tsx` page first, and falls back to
+ * the built-in HTML error page if it doesn't exist (or fails to render).
+ * Never leaves the response as a bare/blank string.
+ */
+async function renderErrorResponse(
+  statusCode: number,
+  pagesDir:   string,
+  res:        ServerResponse,
+  isDev:      boolean,
+  req?:       IncomingMessage,
+  error?:     unknown,
+): Promise<void> {
+  if (await tryRenderErrorPage(statusCode, pagesDir, res, isDev, req, error)) return;
+  sendFallbackErrorPage(res, statusCode, error, isDev);
+}
+
+/** Extracts an HTTP status code from a thrown error, defaulting to 500. */
+function statusFromError(err: unknown): number {
+  const status = (err as any)?.status ?? (err as any)?.statusCode;
+  return Number.isInteger(status) && status >= 400 && status < 600 ? status : 500;
+}
+
 // ─── Main SSR handler ─────────────────────────────────────────────────────────
 
 /**
@@ -207,28 +260,31 @@ export async function serverSideRender(
   // ── Client-side error ────────────────────────────────────────────────────────
   // The browser dispatches a locationchange with ?__clientError= when an
   // unhandled error occurs in a client component or async code.  Map the
-  // params to errorProps and render _500.tsx directly, skipping route matching.
+  // params to errorProps and render the matching error page directly,
+  // skipping route matching. Always resolves to real HTML — never a bare
+  // string or a dead end — so the SPA navigation in bundle.ts can render
+  // it in place instead of falling back to a full-page reload.
   const searchParams = new URL(url, 'http://localhost').searchParams;
   if (searchParams.has('__clientError')) {
+    const rawStatus = Number(searchParams.get('__clientStatus'));
+    const statusCode = Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+
     const errorProps: Record<string, string> = {
       errorMessage: searchParams.get('__clientError') ?? 'Client error',
     };
     const stack = searchParams.get('__clientStack');
     if (stack) errorProps.errorStack = stack;
 
-    const errorFile = path.join(pagesDir, '_500.tsx');
+    const errorFile = path.join(pagesDir, `_${statusCode}.tsx`);
     if (fs.existsSync(errorFile)) {
       try {
-        await renderFile(errorFile, errorProps, url, pagesDir, isDev, res, req, 500, false);
+        await renderFile(errorFile, errorProps, url, pagesDir, isDev, res, req, statusCode, false);
+        return;
       } catch (err) {
-        log.error('Error rendering _500.tsx for client error:', err);
-        res.statusCode = 500;
-        res.end('Internal Server Error');
+        log.error(`Error rendering _${statusCode}.tsx for client error:`, err);
       }
-    } else {
-      res.statusCode = 500;
-      res.end('Internal Server Error');
     }
+    sendFallbackErrorPage(res, statusCode, new Error(errorProps.errorMessage), isDev);
     return;
   }
 
@@ -236,9 +292,7 @@ export async function serverSideRender(
   const routeMatch = matchRoute(cleanUrl, pagesDir);
   if (!routeMatch) {
     log.verbose(`No route found for: ${url}`);
-    if (await tryRenderErrorPage(404, pagesDir, res, isDev, req)) return;
-    res.statusCode = 404;
-    res.end('Page not found');
+    await renderErrorResponse(404, pagesDir, res, isDev, req);
     return;
   }
 
@@ -249,8 +303,12 @@ export async function serverSideRender(
     await renderFile(filePath, params, url, pagesDir, isDev, res, req, 200, skipClientSSR);
   } catch (err) {
     log.error('SSR render error:', err);
-    if (await tryRenderErrorPage(500, pagesDir, res, isDev, req, err)) return;
-    res.statusCode = 500;
-    res.end('Internal Server Error');
+    // Respect a thrown error's own status (e.g. `throw Object.assign(new
+    // Error('Bad input'), { status: 400 })`) so a project-provided
+    // `_400.tsx` is tried before falling back to `_500.tsx`/the built-in
+    // fallback page.
+    const statusCode = statusFromError(err);
+    if (statusCode !== 500 && await tryRenderErrorPage(statusCode, pagesDir, res, isDev, req, err)) return;
+    await renderErrorResponse(500, pagesDir, res, isDev, req, err);
   }
 }

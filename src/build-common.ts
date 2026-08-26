@@ -39,6 +39,55 @@ const NODE_BUILTINS = [
   'perf_hooks', 'string_decoder', 'timers', 'async_hooks', 'v8', 'vm',
 ];
 
+// ─── Fallback error page (shared across all production server targets) ───────
+
+/**
+ * Plain-JS source of a self-contained HTML error page renderer, inlined
+ * verbatim into the generated server entry for every production target
+ * (Node, Vercel, Cloudflare).
+ *
+ * Why inlined instead of imported: these targets each emit a single,
+ * self-contained runtime file (or are bundled independently by esbuild per
+ * target) with no dependency on `src/` at runtime, so the renderer can't be
+ * a normal module import — it has to be spliced into the generated source
+ * as text. It intentionally mirrors `renderFallbackErrorPage` in
+ * `error-page.ts` (used by the dev server), so a project sees the same
+ * error UI in `nuke dev` and in production.
+ *
+ * This exists so that whenever a project doesn't provide a matching
+ * `_<status>.tsx` page, the server never falls back to a bare
+ * "Internal Server Error" string (which isn't `text/html`, so a client-side
+ * error can't be rendered in place and used to force a confusing full-page
+ * navigation) and never leaves the response unfinished. `__nukeErrorPage__`
+ * always returns real HTML explaining the actual status/message/stack.
+ */
+export const FALLBACK_ERROR_PAGE_JS = `
+const __NUKE_STATUS_TEXT__ = {
+  400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found',
+  405: 'Method Not Allowed', 408: 'Request Timeout', 409: 'Conflict',
+  422: 'Unprocessable Entity', 429: 'Too Many Requests',
+  500: 'Internal Server Error', 502: 'Bad Gateway', 503: 'Service Unavailable', 504: 'Gateway Timeout',
+};
+function __nukeEscapeHtml__(input) {
+  return String(input)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function __nukeErrorPage__(statusCode, message, stack, isDev) {
+  const statusText = __NUKE_STATUS_TEXT__[statusCode] || (statusCode >= 500 ? 'Server Error' : statusCode >= 400 ? 'Client Error' : 'Error');
+  const heading = statusCode >= 500 ? 'Something broke on the server' : "This request couldn't be handled";
+  const msg = message ? __nukeEscapeHtml__(message) : (statusCode >= 500 ? 'An unexpected error occurred while handling this request.' : 'The page or resource you requested could not be found or was invalid.');
+  const stackBlock = (isDev && stack) ? ('<pre class="stack">' + __nukeEscapeHtml__(stack) + '</pre>') : '';
+  const hint = isDev ? ('<p class="hint">Add <code>app/pages/_' + statusCode + '.tsx</code> to customize this screen. This fallback only shows in development.</p>') : '';
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" /><meta name="robots" content="noindex" /><title>' + statusCode + ' ' + __nukeEscapeHtml__(statusText) + '</title><style>:root{color-scheme:light dark}*{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;background:#0b0d12;color:#e6e8eb;padding:24px}.card{max-width:640px;width:100%}.code{font-size:14px;letter-spacing:.08em;text-transform:uppercase;color:#ff5c5c;font-weight:600;margin:0 0 8px}h1{font-size:28px;margin:0 0 12px;line-height:1.25}p{font-size:15px;line-height:1.6;color:#a7adb8;margin:0 0 16px}.hint code{background:#171a21;padding:2px 6px;border-radius:4px;font-size:13px}.stack{margin-top:16px;padding:16px;background:#14161c;border:1px solid #23262f;border-radius:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px;line-height:1.55;color:#ff9d9d;overflow-x:auto;white-space:pre-wrap;word-break:break-word;max-height:360px;overflow-y:auto}</style></head><body><div class="card"><p class="code">' + statusCode + ' \\u00b7 ' + __nukeEscapeHtml__(statusText) + '</p><h1>' + heading + '</h1><p>' + msg + '</p>' + stackBlock + hint + '</div></body></html>';
+}
+function __nukeSendErrorPage__(res, statusCode, message, stack, isDev) {
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.end(__nukeErrorPage__(statusCode, message, stack, isDev));
+}
+`.trim();
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export interface AnalyzedRoute {

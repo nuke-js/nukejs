@@ -56,6 +56,7 @@ import {
   buildClientComponentTagImports,
   buildCombinedBundle,
   copyPublicFiles,
+  FALLBACK_ERROR_PAGE_JS,
 } from './build-common';
 
 // ─── Output directories ───────────────────────────────────────────────────────
@@ -210,6 +211,13 @@ class __NodeResponse__ {
   // Await this inside the fetch handler to get the completed Web Response.
   toResponse() { return this._promise; }
 }
+
+// ── Fallback error page ─────────────────────────────────────────────────────
+// Used whenever the project doesn't ship a _404.tsx / _500.tsx page (or that
+// page itself fails to render), so an error always shows real HTML explaining
+// what happened instead of a bare "Internal Server Error" string.
+const __NUKE_DEV__ = process.env.NODE_ENV !== 'production';
+${FALLBACK_ERROR_PAGE_JS}
 `;
 
 // ─── API dispatcher (CF-flavoured) ───────────────────────────────────────────
@@ -355,9 +363,16 @@ function makePagesDispatcherSource(
     ? `import __error_500__ from ${JSON.stringify(errorAdapters.adapter500)};`
     : '';
 
+  // Note: every branch here always ends with `return true` — it always
+  // finishes the response (project error page or the built-in fallback),
+  // so the caller must never treat this as "unhandled" and fall through to
+  // a second, unrelated response. Previously the no-adapter branch omitted
+  // this, so a page that already got a "Not Found" response wrote to `res`
+  // could still be reported as unhandled — the worker entry would then
+  // discard it and return a brand-new empty Response instead.
   const notFoundFallback = errorAdapters.adapter404
-    ? `  try { await __error_404__(req, res); return true; } catch(e) { console.error('[_404 error]', e); }`
-    : `  (res as any).statusCode = 404;\n  res.setHeader('content-type', 'text/plain; charset=utf-8');\n  res.end('Not Found');`;
+    ? `  try { await __error_404__(req, res); return true; } catch(e) { console.error('[_404 error]', e); __nukeSendErrorPage__(res, 404, undefined, undefined, __NUKE_DEV__); return true; }`
+    : `  __nukeSendErrorPage__(res, 404, undefined, undefined, __NUKE_DEV__);\n  return true;`;
 
   const clientErrHandler = errorAdapters.adapter500
     ? /* ts */`    try {
@@ -368,21 +383,36 @@ function makePagesDispatcherSource(
       (req as any).url = '/_500?' + eq.toString();
       await __error_500__(req, res);
       return true;
-    } catch(e) { console.error('[_500 client error]', e); }`
-    : `    (res as any).statusCode = 500; res.end('Internal Server Error'); return true;`;
+    } catch(e) {
+      console.error('[_500 client error]', e);
+      __nukeSendErrorPage__(res, 500, url.searchParams.get('__clientError') || 'Client error', url.searchParams.get('__clientStack') || undefined, __NUKE_DEV__);
+      return true;
+    }`
+    : `    __nukeSendErrorPage__(res, 500, url.searchParams.get('__clientError') || 'Client error', url.searchParams.get('__clientStack') || undefined, __NUKE_DEV__);\n    return true;`;
 
   const errHandler = errorAdapters.adapter500
-    ? /* ts */`    try {
+    ? /* ts */`    {
       const errMsg   = err instanceof Error ? err.message : String(err);
       const errStack = err instanceof Error ? err.stack   : undefined;
-      const eq = new URLSearchParams();
-      eq.set('__errorMessage', errMsg);
-      if (errStack) eq.set('__errorStack', errStack);
-      (req as any).url = '/_500?' + eq.toString();
-      await __error_500__(req, res);
+      try {
+        const eq = new URLSearchParams();
+        eq.set('__errorMessage', errMsg);
+        if (errStack) eq.set('__errorStack', errStack);
+        (req as any).url = '/_500?' + eq.toString();
+        await __error_500__(req, res);
+        return true;
+      } catch(e) {
+        console.error('[_500 error]', e);
+        __nukeSendErrorPage__(res, 500, errMsg, errStack, __NUKE_DEV__);
+        return true;
+      }
+    }`
+    : `    {
+      const errMsg   = err instanceof Error ? err.message : String(err);
+      const errStack = err instanceof Error ? err.stack   : undefined;
+      __nukeSendErrorPage__(res, 500, errMsg, errStack, __NUKE_DEV__);
       return true;
-    } catch(e) { console.error('[_500 error]', e); }`
-    : `    (res as any).statusCode = 500; res.end('Internal Server Error'); return true;`;
+    }`;
 
   return /* ts */`\
 import type { IncomingMessage, ServerResponse } from 'http';

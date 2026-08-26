@@ -25,6 +25,7 @@ import {
   bundleApiHandler,
   buildCombinedBundle,
   copyPublicFiles,
+  FALLBACK_ERROR_PAGE_JS,
   type AnalyzedRoute,
 } from './build-common';
 
@@ -195,8 +196,15 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const { routes } = JSON.parse(fs.readFileSync(path.join(__dirname, 'manifest.json'), 'utf-8'));
 const compiled   = routes.map(r => ({ ...r, regex: new RegExp(r.srcRegex) }));
 
-const STATIC_DIR = path.join(__dirname, 'static');
-const MIME_MAP   = { ${MIME_MAP_ENTRIES} };
+const STATIC_DIR  = path.join(__dirname, 'static');
+const MIME_MAP    = { ${MIME_MAP_ENTRIES} };
+const __NUKE_DEV__ = process.env.NODE_ENV !== 'production';
+
+// ── Fallback error page ───────────────────────────────────────────────────────
+// Used whenever the project doesn't ship a _404.tsx / _500.tsx page (or that
+// page itself fails to render), so an error always shows real HTML explaining
+// what happened instead of a bare "Internal Server Error" string.
+${FALLBACK_ERROR_PAGE_JS}
 
 // ── Middleware ──────────────────────────────────────────────────────────────
 // Load user middleware (compiled from middleware.ts at build time) once at
@@ -228,9 +236,7 @@ const server = http.createServer(async (req, res) => {
     } catch(e) {
       console.error('[middleware error]', e);
       if (!res.headersSent) {
-        res.statusCode = 500;
-        res.setHeader('Content-Type', 'text/plain');
-        res.end('Internal Server Error');
+        __nukeSendErrorPage__(res, 500, e instanceof Error ? e.message : String(e), e instanceof Error ? e.stack : undefined, __NUKE_DEV__);
       }
       return;
     }
@@ -258,26 +264,28 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // 2. Client-side error — navigate directly to _500 page.
+  // 2. Client-side error — render the matching error page in place. Always
+  //    resolves to real HTML (either the project's _500.mjs or the built-in
+  //    fallback), never a bare string, so the client's SPA navigation can
+  //    swap it into #app instead of falling back to a full-page reload.
   {
     const qs = new URL(url, 'http://localhost').searchParams;
     if (qs.has('__clientError')) {
+      const errMsg   = qs.get('__clientError') || 'Client error';
+      const errStack = qs.get('__clientStack') || undefined;
       const e500 = path.join(__dirname, 'pages', '_500.mjs');
       if (fs.existsSync(e500)) {
         try {
           const m500 = await import(pathToFileURL(e500).href);
           const eq = new URLSearchParams();
-          eq.set('__errorMessage', qs.get('__clientError') || 'Client error');
-          const stack = qs.get('__clientStack');
-          if (stack) eq.set('__errorStack', stack);
+          eq.set('__errorMessage', errMsg);
+          if (errStack) eq.set('__errorStack', errStack);
           req.url = '/_500?' + eq.toString();
           await m500.default(req, res);
           return;
         } catch (e) { console.error('[_500 render error]', e); }
       }
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'text/plain');
-      res.end('Internal Server Error');
+      __nukeSendErrorPage__(res, 500, errMsg, errStack, __NUKE_DEV__);
       return;
     }
   }
@@ -305,13 +313,13 @@ const server = http.createServer(async (req, res) => {
       await mod.default(req, res);
     } catch (err) {
       console.error('[handler error]', err);
+      // Inject error info as query params so _500 page receives them as props.
+      const errMsg   = err instanceof Error ? err.message : String(err);
+      const errStack = err instanceof Error ? err.stack   : undefined;
       const e500 = path.join(__dirname, 'pages', '_500.mjs');
       if (fs.existsSync(e500)) {
         try {
           const m500 = await import(pathToFileURL(e500).href);
-          // Inject error info as query params so _500 page receives them as props.
-          const errMsg   = err instanceof Error ? err.message : String(err);
-          const errStack = err instanceof Error ? err.stack   : undefined;
           const errStatus = err?.status ?? err?.statusCode;
           const eq = new URLSearchParams();
           eq.set('__errorMessage', errMsg);
@@ -322,14 +330,14 @@ const server = http.createServer(async (req, res) => {
           return;
         } catch (e) { console.error('[_500 render error]', e); }
       }
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'text/plain');
-      res.end('Internal Server Error');
+      // No _500.tsx (or it failed) — always answer with real, informative
+      // HTML rather than a bare "Internal Server Error" string.
+      __nukeSendErrorPage__(res, 500, errMsg, errStack, __NUKE_DEV__);
     }
     return;
   }
 
-  // 3. 404 — serve _404.mjs if built, otherwise plain text.
+  // 3. 404 — serve _404.mjs if built, otherwise the built-in fallback page.
   const e404 = path.join(__dirname, 'pages', '_404.mjs');
   if (fs.existsSync(e404)) {
     try {
@@ -338,9 +346,7 @@ const server = http.createServer(async (req, res) => {
       return;
     } catch (err) { console.error('[_404 render error]', err); }
   }
-  res.statusCode = 404;
-  res.setHeader('Content-Type', 'text/plain');
-  res.end('Not found');
+  __nukeSendErrorPage__(res, 404, undefined, undefined, __NUKE_DEV__);
 });
 
 const PORT = Number(process.env.PORT ?? 3000);
