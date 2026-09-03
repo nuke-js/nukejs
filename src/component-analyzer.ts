@@ -54,6 +54,96 @@ export interface ComponentInfo {
 // In production builds the analysis runs once per build, so no cache is needed.
 const componentCache = new Map<string, ComponentInfo>();
 
+// ─── tsconfig path-alias resolution ───────────────────────────────────────────
+
+interface TsconfigPathsConfig {
+  baseUrl: string;
+  entries: { prefix: string; suffix: string; targets: string[] }[];
+}
+
+// Memoises the parsed tsconfig.json paths config per working directory (not
+// just once for the process) — keyed by cwd rather than a single value so
+// that test suites and programmatic/multi-project usage that change
+// process.cwd() don't see a stale config from an earlier directory. A `null`
+// entry means "no usable tsconfig found for this cwd".
+const tsconfigPathsCache = new Map<string, TsconfigPathsConfig | null>();
+
+/**
+ * Loads `compilerOptions.baseUrl`/`paths` from the consuming project's
+ * `tsconfig.json` (resolved from `process.cwd()`), so that import specifiers
+ * using path aliases (e.g. `@/components/Button`) can be resolved the same
+ * way TypeScript and bundlers resolve them.
+ *
+ * Strips `//` and `/* *\/` comments before parsing since tsconfig.json
+ * commonly uses JSONC. Returns `null` (and caches that) when no tsconfig.json
+ * exists or it can't be parsed, so callers silently fall back to
+ * relative-only resolution.
+ */
+function loadTsconfigPaths(): TsconfigPathsConfig | null {
+  const cwd = process.cwd();
+  if (tsconfigPathsCache.has(cwd)) return tsconfigPathsCache.get(cwd)!;
+
+  let result: TsconfigPathsConfig | null;
+  try {
+    const tsconfigPath = path.resolve(cwd, 'tsconfig.json');
+    const raw = fs
+      .readFileSync(tsconfigPath, 'utf-8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')   // strip /* block comments */
+      .replace(/(^|[^:])\/\/.*$/gm, '$1'); // strip // line comments (not inside URLs like https://)
+    const json = JSON.parse(raw);
+    const compilerOptions = json.compilerOptions || {};
+    const baseUrl: string = compilerOptions.baseUrl || '.';
+    const paths: Record<string, string[]> = compilerOptions.paths || {};
+
+    const entries = Object.entries(paths).map(([pattern, targets]) => {
+      const star = pattern.indexOf('*');
+      return {
+        prefix: star === -1 ? pattern : pattern.slice(0, star),
+        suffix: star === -1 ? '' : pattern.slice(star + 1),
+        targets,
+      };
+    });
+
+    result = { baseUrl, entries };
+  } catch {
+    result = null;
+  }
+
+  tsconfigPathsCache.set(cwd, result);
+  return result;
+}
+
+/**
+ * Resolves an import specifier against the project's tsconfig `paths`
+ * mapping (e.g. `"@/*": ["./*"]`), returning an absolute path when the
+ * specifier matches an alias pattern, or `null` when it doesn't (npm
+ * package, unmapped specifier, or no tsconfig paths configured).
+ *
+ * Only single-wildcard patterns are supported (`"@/*"`, `"~utils"`), which
+ * covers the standard `paths` conventions used by TypeScript/bundler configs.
+ */
+function resolveAliasSpec(spec: string): string | null {
+  const cfg = loadTsconfigPaths();
+  if (!cfg) return null;
+
+  for (const { prefix, suffix, targets } of cfg.entries) {
+    if (
+      spec.startsWith(prefix) &&
+      spec.endsWith(suffix) &&
+      spec.length >= prefix.length + suffix.length
+    ) {
+      const middle = spec.slice(prefix.length, spec.length - suffix.length);
+      for (const target of targets) {
+        const star = target.indexOf('*');
+        const mapped = star === -1 ? target : target.slice(0, star) + middle + target.slice(star + 1);
+        return path.resolve(process.cwd(), cfg.baseUrl, mapped);
+      }
+    }
+  }
+
+  return null;
+}
+
 // ─── Client boundary detection ────────────────────────────────────────────────
 
 /**
@@ -146,7 +236,10 @@ export function analyzeComponent(filePath: string, pagesDir: string): ComponentI
  *
  * Non-local specifiers (npm packages) are skipped, except `nukejs` itself —
  * which is resolved to our own index file so built-in "use client" components
- * like `<Link>` are included in the client component discovery walk.
+ * like `<Link>` are included in the client component discovery walk — and
+ * specifiers matching the consuming project's tsconfig `paths` aliases (e.g.
+ * `@/components/Button`), which are resolved via resolveAliasSpec() so the
+ * walk can follow projects that use path aliases instead of relative imports.
  *
  * Extensions are tried in priority order if the specifier has none.
  */
@@ -175,11 +268,15 @@ function extractImports(filePath: string): string[] {
       continue;
     }
 
-    // Skip npm packages and other non-local specifiers.
-    if (!spec.startsWith('.') && !spec.startsWith('/')) continue;
+    // Resolve tsconfig path aliases (e.g. `@/components/Button`) up front —
+    // these don't start with '.' or '/' but are still local to the project.
+    const aliasResolved = resolveAliasSpec(spec);
+
+    // Skip npm packages and other non-local, non-aliased specifiers.
+    if (!spec.startsWith('.') && !spec.startsWith('/') && !aliasResolved) continue;
 
     // Resolve to an absolute path, trying extensions if needed.
-    let resolved = path.resolve(dir, spec);
+    let resolved = aliasResolved ?? path.resolve(dir, spec);
     const EXTS = ['.tsx', '.ts', '.jsx', '.js'] as const;
     const isFile = (p: string) => fs.existsSync(p) && fs.statSync(p).isFile();
 
