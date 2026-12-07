@@ -12,7 +12,7 @@
  *
  * Notes on bundling strategy:
  *   - npm packages are FULLY BUNDLED (no node_modules at Vercel runtime).
- *   - Node built-ins are kept external (available in the nodejs20.x runtime).
+ *   - Node built-ins are kept external (available in the nodejs24.x runtime).
  *   - A createRequire banner lets CJS packages (mongoose, etc.) resolve Node
  *     built-ins correctly inside the ESM output bundle.
  */
@@ -100,7 +100,7 @@ function emitVercelFunction(name: string, bundleText: string): void {
   fs.writeFileSync(path.join(funcDir, 'index.mjs'), bundleText);
   fs.writeFileSync(
     path.join(funcDir, '.vc-config.json'),
-    JSON.stringify({ runtime: 'nodejs20.x', handler: 'index.mjs', launcherType: 'Nodejs' }, null, 2),
+    JSON.stringify({ runtime: 'nodejs24.x', handler: 'index.mjs', launcherType: 'Nodejs' }, null, 2),
   );
 }
 
@@ -533,7 +533,7 @@ fs.writeFileSync(
 );
 fs.writeFileSync(
   path.resolve('vercel.json'),
-  JSON.stringify({ runtime: 'nodejs20.x' }, null, 2),
+  JSON.stringify({ runtime: 'nodejs24.x' }, null, 2),
 );
 
 // ─── Static assets ────────────────────────────────────────────────────────────
